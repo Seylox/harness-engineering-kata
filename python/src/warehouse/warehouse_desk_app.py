@@ -113,6 +113,27 @@ class ParsedCommand:
     args: list[str]
 
 
+@dataclass
+class CountSnapshot:
+    sku: str
+    on_hand: int
+    reserved: int
+
+    @property
+    def available(self):
+        return self.on_hand - self.reserved
+
+
+@dataclass
+class EndOfDaySnapshot:
+    shipped: int
+    backorder: int
+    cancelled: int
+    cash_balance: float
+    low_stock_skus: list[str]
+    events: list[str]
+
+
 class WarehouseDeskApp:
     def __init__(self, clock=None):
         self._inventory = InventoryState()
@@ -236,11 +257,10 @@ class WarehouseDeskApp:
         self._event_log.append(f"order {order_id} could not be cancelled from state {status}")
 
     def _handle_count(self, command: ParsedCommand):
-        sku = command.args[0]
-        on_hand = self._stock.get(sku, 0)
-        reserved = self._reserved.get(sku, 0)
+        snapshot = self._count_snapshot(command.args[0])
         self._event_log.append(
-            f"count {sku} onHand={on_hand} reserved={reserved} available={on_hand - reserved}"
+            "count "
+            f"{snapshot.sku} onHand={snapshot.on_hand} reserved={snapshot.reserved} available={snapshot.available}"
         )
 
     def _handle_dump(self, _command: ParsedCommand):
@@ -321,18 +341,38 @@ class WarehouseDeskApp:
 
     def print_end_of_day_report(self):
         self._expire_reservations()
-        shipped = sum(1 for status in self._order_status.values() if status == ORDER_SHIPPED)
-        backorder = sum(1 for status in self._order_status.values() if status == ORDER_BACKORDER)
-        cancelled = sum(1 for status in self._order_status.values() if status.startswith(ORDER_CANCELLED))
-        low_stock = self._inventory.low_stock_skus()
+        snapshot = self._end_of_day_snapshot()
         print()
         print(REPORT_SEPARATOR)
-        print(f"orders shipped: {shipped}")
-        print(f"orders backordered: {backorder}")
-        print(f"orders cancelled: {cancelled}")
-        print(f"cash balance: {self._cash_balance:.2f}")
-        print(f"low stock skus: {low_stock}")
+        print(f"orders shipped: {snapshot.shipped}")
+        print(f"orders backordered: {snapshot.backorder}")
+        print(f"orders cancelled: {snapshot.cancelled}")
+        print(f"cash balance: {snapshot.cash_balance:.2f}")
+        print(f"low stock skus: {snapshot.low_stock_skus}")
         print()
         print("events:")
-        for event in self._event_log:
+        for event in snapshot.events:
             print(f" - {event}")
+
+    def _count_snapshot(self, sku: str):
+        return CountSnapshot(
+            sku=sku,
+            on_hand=self._stock.get(sku, 0),
+            reserved=self._reserved.get(sku, 0),
+        )
+
+    def _end_of_day_snapshot(self):
+        return EndOfDaySnapshot(
+            shipped=self._count_orders_with_status(ORDER_SHIPPED),
+            backorder=self._count_orders_with_status(ORDER_BACKORDER),
+            cancelled=self._count_cancelled_orders(),
+            cash_balance=self._cash_balance,
+            low_stock_skus=self._inventory.low_stock_skus(),
+            events=list(self._event_log),
+        )
+
+    def _count_orders_with_status(self, expected_status: str):
+        return sum(1 for status in self._order_status.values() if status == expected_status)
+
+    def _count_cancelled_orders(self):
+        return sum(1 for status in self._order_status.values() if status.startswith(ORDER_CANCELLED))
