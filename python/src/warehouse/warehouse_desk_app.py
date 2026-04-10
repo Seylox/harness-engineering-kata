@@ -107,6 +107,12 @@ class ReservationState:
         ]
 
 
+@dataclass
+class ParsedCommand:
+    name: str
+    args: list[str]
+
+
 class WarehouseDeskApp:
     def __init__(self, clock=None):
         self._inventory = InventoryState()
@@ -190,20 +196,20 @@ class WarehouseDeskApp:
 
     def process_line(self, line: str):
         self._expire_reservations()
-        parts = line.split(";")
-        handler = self._handlers.get(parts[0])
+        command = self._parse_command(line)
+        handler = self._handlers.get(command.name)
         if handler is None:
             self._event_log.append(f"unknown command: {line}")
             return
-        handler(parts)
+        handler(command)
 
-    def _handle_receive(self, parts: list[str]):
-        sku, qty, unit_cost = parts[1], int(parts[2].strip()), float(parts[3].strip())
+    def _handle_receive(self, command: ParsedCommand):
+        sku, qty, unit_cost = command.args[0], int(command.args[1].strip()), float(command.args[2].strip())
         self._inventory.receive(sku, qty, unit_cost)
         self._event_log.append(f"received {qty} of {sku} at {unit_cost}")
 
-    def _handle_sell(self, parts: list[str]):
-        customer, sku, qty = parts[1], parts[2], int(parts[3].strip())
+    def _handle_sell(self, command: ParsedCommand):
+        customer, sku, qty = command.args[0], command.args[1], int(command.args[2].strip())
         order_id = self._orders.create(sku, qty)
         if self._inventory.available_qty(sku) < qty:
             self._orders.mark(order_id, ORDER_BACKORDER)
@@ -212,8 +218,8 @@ class WarehouseDeskApp:
         total = self._ship_order(order_id)
         self._event_log.append(f"order {order_id} shipped to {customer} amount={total}")
 
-    def _handle_cancel(self, parts: list[str]):
-        order_id = parts[1]
+    def _handle_cancel(self, command: ParsedCommand):
+        order_id = command.args[0]
         status = self._order_status.get(order_id)
         if status is None:
             self._event_log.append(f"cannot cancel {order_id} because it does not exist")
@@ -229,24 +235,24 @@ class WarehouseDeskApp:
             return
         self._event_log.append(f"order {order_id} could not be cancelled from state {status}")
 
-    def _handle_count(self, parts: list[str]):
-        sku = parts[1]
+    def _handle_count(self, command: ParsedCommand):
+        sku = command.args[0]
         on_hand = self._stock.get(sku, 0)
         reserved = self._reserved.get(sku, 0)
         self._event_log.append(
             f"count {sku} onHand={on_hand} reserved={reserved} available={on_hand - reserved}"
         )
 
-    def _handle_dump(self, _parts: list[str]):
+    def _handle_dump(self, _command: ParsedCommand):
         print("---- dump ----")
         print(f"stock={self._stock}")
         print(f"reserved={self._reserved}")
         print(f"orders={self._order_status}")
         print(f"cashBalance={self._cash_balance}")
 
-    def _handle_reserve(self, parts: list[str]):
-        customer, sku = parts[1], parts[2]
-        qty, minutes = int(parts[3].strip()), int(parts[4].strip())
+    def _handle_reserve(self, command: ParsedCommand):
+        customer, sku = command.args[0], command.args[1]
+        qty, minutes = int(command.args[2].strip()), int(command.args[3].strip())
         if self._inventory.available_qty(sku) < qty:
             self._event_log.append(f"reservation rejected for {customer} sku={sku} qty={qty}")
             return
@@ -255,8 +261,8 @@ class WarehouseDeskApp:
         reservation_id = self._reservation_state.create(customer, sku, qty, expires_at)
         self._event_log.append(f"reservation {reservation_id} created for {customer} sku={sku} qty={qty}")
 
-    def _handle_confirm(self, parts: list[str]):
-        reservation_id = parts[1]
+    def _handle_confirm(self, command: ParsedCommand):
+        reservation_id = command.args[0]
         reservation = self._get_active_reservation(reservation_id, "confirm")
         if reservation is None:
             return
@@ -267,12 +273,16 @@ class WarehouseDeskApp:
         reservation.order_id = order_id
         self._event_log.append(f"reservation {reservation_id} confirmed as order {order_id} amount={total}")
 
-    def _handle_release(self, parts: list[str]):
-        reservation_id = parts[1]
+    def _handle_release(self, command: ParsedCommand):
+        reservation_id = command.args[0]
         reservation = self._get_active_reservation(reservation_id, "release")
         if reservation is None:
             return
         self._complete_reservation(reservation_id, reservation, RESERVATION_RELEASED, "released")
+
+    def _parse_command(self, line: str):
+        parts = line.split(";")
+        return ParsedCommand(name=parts[0], args=parts[1:])
 
     def _get_active_reservation(self, reservation_id: str, action: str):
         reservation = self._reservation_state.get(reservation_id)
