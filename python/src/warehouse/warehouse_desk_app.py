@@ -30,6 +30,32 @@ class InventoryState:
     price: dict[str, float] = field(default_factory=dict)
     cash_balance: float = 0.0
 
+    def receive(self, sku: str, qty: int, unit_cost: float):
+        self.stock[sku] = self.stock.get(sku, 0) + qty
+        self.cash_balance -= qty * unit_cost
+
+    def available_qty(self, sku: str):
+        return self.stock.get(sku, 0) - self.reserved.get(sku, 0)
+
+    def reserve(self, sku: str, qty: int):
+        self.reserved[sku] = self.reserved.get(sku, 0) + qty
+
+    def release_reservation(self, sku: str, qty: int):
+        self.reserved[sku] -= qty
+
+    def ship(self, sku: str, qty: int):
+        self.stock[sku] = self.stock.get(sku, 0) - qty
+        total = self.price.get(sku, 0.0) * qty
+        self.cash_balance += total
+        return total
+
+    def restock_cancelled_order(self, sku: str, qty: int):
+        self.stock[sku] = self.stock.get(sku, 0) + qty
+        self.cash_balance -= self.price.get(sku, 0.0) * qty
+
+    def low_stock_skus(self):
+        return [sku for sku, qty in self.stock.items() if qty < LOW_STOCK_THRESHOLD]
+
 
 @dataclass
 class OrderState:
@@ -37,6 +63,16 @@ class OrderState:
     sku: dict[str, str] = field(default_factory=dict)
     qty: dict[str, int] = field(default_factory=dict)
     next_number: int = 1001
+
+    def create(self, sku: str, qty: int):
+        order_id = f"{ORDER_PREFIX}{self.next_number}"
+        self.next_number += 1
+        self.sku[order_id] = sku
+        self.qty[order_id] = qty
+        return order_id
+
+    def mark(self, order_id: str, status: str):
+        self.status[order_id] = status
 
 
 @dataclass
@@ -53,6 +89,22 @@ class Reservation:
 class ReservationState:
     records: dict[str, Reservation] = field(default_factory=dict)
     next_number: int = 2001
+
+    def create(self, customer: str, sku: str, qty: int, expires_at: float):
+        reservation_id = f"{RESERVATION_PREFIX}{self.next_number}"
+        self.next_number += 1
+        self.records[reservation_id] = Reservation(customer, sku, qty, expires_at)
+        return reservation_id
+
+    def get(self, reservation_id: str):
+        return self.records.get(reservation_id)
+
+    def active_expired_ids(self, now: float):
+        return [
+            reservation_id
+            for reservation_id, reservation in self.records.items()
+            if reservation.status == RESERVATION_ACTIVE and reservation.expires_at <= now
+        ]
 
 
 class WarehouseDeskApp:
@@ -147,15 +199,14 @@ class WarehouseDeskApp:
 
     def _handle_receive(self, parts: list[str]):
         sku, qty, unit_cost = parts[1], int(parts[2].strip()), float(parts[3].strip())
-        self._stock[sku] = self._stock.get(sku, 0) + qty
-        self._inventory.cash_balance -= qty * unit_cost
+        self._inventory.receive(sku, qty, unit_cost)
         self._event_log.append(f"received {qty} of {sku} at {unit_cost}")
 
     def _handle_sell(self, parts: list[str]):
         customer, sku, qty = parts[1], parts[2], int(parts[3].strip())
-        order_id = self._create_order_record(sku, qty)
-        if self._available_qty(sku) < qty:
-            self._order_status[order_id] = ORDER_BACKORDER
+        order_id = self._orders.create(sku, qty)
+        if self._inventory.available_qty(sku) < qty:
+            self._orders.mark(order_id, ORDER_BACKORDER)
             self._event_log.append(f"order {order_id} backordered for {customer} sku={sku} qty={qty}")
             return
         total = self._ship_order(order_id)
@@ -168,12 +219,12 @@ class WarehouseDeskApp:
             self._event_log.append(f"cannot cancel {order_id} because it does not exist")
             return
         if status == ORDER_BACKORDER:
-            self._order_status[order_id] = ORDER_CANCELLED
+            self._orders.mark(order_id, ORDER_CANCELLED)
             self._event_log.append(f"cancelled backorder {order_id}")
             return
         if status == ORDER_SHIPPED:
             self._restock_cancelled_order(order_id)
-            self._order_status[order_id] = ORDER_CANCELLED_AFTER_SHIP
+            self._orders.mark(order_id, ORDER_CANCELLED_AFTER_SHIP)
             self._event_log.append(f"cancelled shipped order {order_id} with restock")
             return
         self._event_log.append(f"order {order_id} could not be cancelled from state {status}")
@@ -196,13 +247,12 @@ class WarehouseDeskApp:
     def _handle_reserve(self, parts: list[str]):
         customer, sku = parts[1], parts[2]
         qty, minutes = int(parts[3].strip()), int(parts[4].strip())
-        if self._available_qty(sku) < qty:
+        if self._inventory.available_qty(sku) < qty:
             self._event_log.append(f"reservation rejected for {customer} sku={sku} qty={qty}")
             return
-        reservation_id = self._new_identifier(RESERVATION_PREFIX, self._reservation_state)
-        self._reserved[sku] = self._reserved.get(sku, 0) + qty
+        self._inventory.reserve(sku, qty)
         expires_at = self._clock() + (minutes * SECONDS_PER_MINUTE)
-        self._reservations[reservation_id] = Reservation(customer, sku, qty, expires_at)
+        reservation_id = self._reservation_state.create(customer, sku, qty, expires_at)
         self._event_log.append(f"reservation {reservation_id} created for {customer} sku={sku} qty={qty}")
 
     def _handle_confirm(self, parts: list[str]):
@@ -210,8 +260,8 @@ class WarehouseDeskApp:
         reservation = self._get_active_reservation(reservation_id, "confirm")
         if reservation is None:
             return
-        self._reserved[reservation.sku] -= reservation.qty
-        order_id = self._create_order_record(reservation.sku, reservation.qty)
+        self._inventory.release_reservation(reservation.sku, reservation.qty)
+        order_id = self._orders.create(reservation.sku, reservation.qty)
         total = self._ship_order(order_id)
         reservation.status = RESERVATION_CONFIRMED
         reservation.order_id = order_id
@@ -225,7 +275,7 @@ class WarehouseDeskApp:
         self._complete_reservation(reservation_id, reservation, RESERVATION_RELEASED, "released")
 
     def _get_active_reservation(self, reservation_id: str, action: str):
-        reservation = self._reservations.get(reservation_id)
+        reservation = self._reservation_state.get(reservation_id)
         if reservation is None:
             self._event_log.append(f"cannot {action} {reservation_id} because it does not exist")
             return None
@@ -238,51 +288,33 @@ class WarehouseDeskApp:
         return reservation
 
     def _expire_reservations(self):
-        now = self._clock()
-        for reservation_id, reservation in self._reservations.items():
-            if reservation.status == RESERVATION_ACTIVE and reservation.expires_at <= now:
-                self._complete_reservation(reservation_id, reservation, RESERVATION_EXPIRED, "expired")
+        for reservation_id in self._reservation_state.active_expired_ids(self._clock()):
+            reservation = self._reservations[reservation_id]
+            self._complete_reservation(reservation_id, reservation, RESERVATION_EXPIRED, "expired")
 
     def _complete_reservation(self, reservation_id: str, reservation: Reservation, status: str, action: str):
-        self._reserved[reservation.sku] -= reservation.qty
+        self._inventory.release_reservation(reservation.sku, reservation.qty)
         reservation.status = status
         self._event_log.append(f"{action} reservation {reservation_id}")
-
-    def _create_order_record(self, sku: str, qty: int):
-        order_id = self._new_identifier(ORDER_PREFIX, self._orders)
-        self._order_sku[order_id] = sku
-        self._order_qty[order_id] = qty
-        return order_id
 
     def _ship_order(self, order_id: str):
         sku = self._order_sku[order_id]
         qty = self._order_qty[order_id]
-        self._stock[sku] = self._stock.get(sku, 0) - qty
-        total = self._price.get(sku, 0.0) * qty
-        self._inventory.cash_balance += total
-        self._order_status[order_id] = ORDER_SHIPPED
+        total = self._inventory.ship(sku, qty)
+        self._orders.mark(order_id, ORDER_SHIPPED)
         return total
 
     def _restock_cancelled_order(self, order_id: str):
         sku = self._order_sku[order_id]
         qty = self._order_qty.get(order_id, 0)
-        self._stock[sku] = self._stock.get(sku, 0) + qty
-        self._inventory.cash_balance -= self._price.get(sku, 0.0) * qty
-
-    def _available_qty(self, sku: str):
-        return self._stock.get(sku, 0) - self._reserved.get(sku, 0)
-
-    def _new_identifier(self, prefix: str, state):
-        identifier = f"{prefix}{state.next_number}"
-        state.next_number += 1
-        return identifier
+        self._inventory.restock_cancelled_order(sku, qty)
 
     def print_end_of_day_report(self):
         self._expire_reservations()
         shipped = sum(1 for status in self._order_status.values() if status == ORDER_SHIPPED)
         backorder = sum(1 for status in self._order_status.values() if status == ORDER_BACKORDER)
         cancelled = sum(1 for status in self._order_status.values() if status.startswith(ORDER_CANCELLED))
-        low_stock = [sku for sku, qty in self._stock.items() if qty < LOW_STOCK_THRESHOLD]
+        low_stock = self._inventory.low_stock_skus()
         print()
         print(REPORT_SEPARATOR)
         print(f"orders shipped: {shipped}")
