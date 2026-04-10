@@ -112,6 +112,16 @@ class WarehouseDeskAppTest(unittest.TestCase):
 
         self.assertEqual(self.app._event_log[-1], "unknown command: NOPE;anything")
 
+    def test_missing_command_arguments_are_logged_as_invalid(self):
+        self.app.process_line("SELL;alice;PEN-BLACK")
+
+        self.assertEqual(self.app._event_log[-1], "invalid command: SELL;alice;PEN-BLACK")
+
+    def test_invalid_numeric_values_are_logged_as_invalid(self):
+        self.app.process_line("RECV;NOTE-A5;five;2.20")
+
+        self.assertEqual(self.app._event_log[-1], "invalid command: RECV;NOTE-A5;five;2.20")
+
     def test_end_of_day_report_summarizes_orders_low_stock_and_events(self):
         self.app.process_line("SELL;alice;PEN-BLACK;10")
         self.app.process_line("SELL;bob;STAPLER;5")
@@ -267,6 +277,11 @@ class ReservationFeatureTest(unittest.TestCase):
 
         self.assertEqual(self.app._event_log[-1], "expired reservation R2001")
         self.assertIn(" - expired reservation R2001\n", stream.getvalue())
+
+    def test_invalid_reservation_minutes_are_logged_as_invalid(self):
+        self.app.process_line("RESERVE;alice;PEN-BLACK;5;soon")
+
+        self.assertEqual(self.app._event_log[-1], "invalid command: RESERVE;alice;PEN-BLACK;5;soon")
 
 
 if __name__ == "__main__":
