@@ -193,13 +193,43 @@ class WarehouseSnapshot:
     reservations: dict[str, ReservationSnapshot]
 
 
+class WarehouseConsoleRenderer:
+    def render_dump(self, snapshot: WarehouseSnapshot):
+        return (
+            "---- dump ----\n"
+            f"stock={snapshot.stock}\n"
+            f"reserved={snapshot.reserved}\n"
+            f"orders={self._order_statuses(snapshot)}\n"
+            f"cashBalance={snapshot.cash_balance}\n"
+        )
+
+    def render_end_of_day(self, snapshot: EndOfDaySnapshot):
+        lines = [
+            "",
+            REPORT_SEPARATOR,
+            f"orders shipped: {snapshot.shipped}",
+            f"orders backordered: {snapshot.backorder}",
+            f"orders cancelled: {snapshot.cancelled}",
+            f"cash balance: {snapshot.cash_balance:.2f}",
+            f"low stock skus: {snapshot.low_stock_skus}",
+            "",
+            "events:",
+        ]
+        lines.extend(f" - {event}" for event in snapshot.events)
+        return "\n".join(lines) + "\n"
+
+    def _order_statuses(self, snapshot: WarehouseSnapshot):
+        return {order_id: order.status for order_id, order in snapshot.orders.items()}
+
+
 class WarehouseDeskApp:
-    def __init__(self, clock=None):
+    def __init__(self, clock=None, renderer=None):
         self._inventory = InventoryState()
         self._orders = OrderState()
         self._reservation_state = ReservationState()
         self._event_log: list[str] = []
         self._clock = clock or time
+        self._renderer = renderer or WarehouseConsoleRenderer()
         self._handlers = {
             CommandName.RECV: self._handle_receive,
             CommandName.SELL: self._handle_sell,
@@ -327,11 +357,7 @@ class WarehouseDeskApp:
         )
 
     def _handle_dump(self, _command: ParsedCommand):
-        print("---- dump ----")
-        print(f"stock={self._stock}")
-        print(f"reserved={self._reserved}")
-        print(f"orders={self._order_status}")
-        print(f"cashBalance={self._cash_balance}")
+        print(self._renderer.render_dump(self.snapshot()), end="")
 
     def _handle_reserve(self, command: ParsedCommand):
         customer, sku, qty, minutes = command.args
@@ -424,19 +450,7 @@ class WarehouseDeskApp:
         self._inventory.restock_cancelled_order(sku, qty)
 
     def print_end_of_day_report(self):
-        self._expire_reservations()
-        snapshot = self._end_of_day_snapshot()
-        print()
-        print(REPORT_SEPARATOR)
-        print(f"orders shipped: {snapshot.shipped}")
-        print(f"orders backordered: {snapshot.backorder}")
-        print(f"orders cancelled: {snapshot.cancelled}")
-        print(f"cash balance: {snapshot.cash_balance:.2f}")
-        print(f"low stock skus: {snapshot.low_stock_skus}")
-        print()
-        print("events:")
-        for event in snapshot.events:
-            print(f" - {event}")
+        print(self._renderer.render_end_of_day(self.end_of_day_snapshot()), end="")
 
     def snapshot(self):
         return WarehouseSnapshot(

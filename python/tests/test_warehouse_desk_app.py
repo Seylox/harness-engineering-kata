@@ -2,7 +2,7 @@ import io
 import unittest
 from contextlib import redirect_stdout
 
-from src.warehouse.warehouse_desk_app import WarehouseDeskApp
+from src.warehouse.warehouse_desk_app import WarehouseConsoleRenderer, WarehouseDeskApp
 
 
 class WarehouseDeskAppTest(unittest.TestCase):
@@ -137,6 +137,18 @@ class WarehouseDeskAppTest(unittest.TestCase):
         self.assertEqual(snapshot.on_hand, 15)
         self.assertEqual(snapshot.reserved, 0)
         self.assertEqual(snapshot.available, 15)
+
+    def test_renderer_formats_dump_snapshot(self):
+        renderer = WarehouseConsoleRenderer()
+
+        self.assertEqual(
+            renderer.render_dump(self.app.snapshot()),
+            "---- dump ----\n"
+            "stock={'PEN-BLACK': 40, 'PEN-BLUE': 25, 'NOTE-A5': 15, 'STAPLER': 4}\n"
+            "reserved={'PEN-BLACK': 0, 'PEN-BLUE': 0, 'NOTE-A5': 0, 'STAPLER': 0}\n"
+            "orders={}\n"
+            "cashBalance=300.0\n",
+        )
 
     def test_end_of_day_report_summarizes_orders_low_stock_and_events(self):
         self.app.process_line("SELL;alice;PEN-BLACK;10")
@@ -317,6 +329,24 @@ class ReservationFeatureTest(unittest.TestCase):
         self.assertEqual(snapshot.cash_balance, 315.0)
         self.assertEqual(snapshot.low_stock_skus, ["STAPLER"])
         self.assertEqual(snapshot.events[-1], "order O1001 shipped to alice amount=15.0")
+
+    def test_renderer_formats_end_of_day_snapshot(self):
+        renderer = WarehouseConsoleRenderer()
+        self.app.process_line("SELL;alice;PEN-BLACK;10")
+
+        self.assertEqual(
+            renderer.render_end_of_day(self.app.end_of_day_snapshot()),
+            "\n"
+            "==== end of day ====\n"
+            "orders shipped: 1\n"
+            "orders backordered: 0\n"
+            "orders cancelled: 0\n"
+            "cash balance: 315.00\n"
+            "low stock skus: ['STAPLER']\n"
+            "\n"
+            "events:\n"
+            " - order O1001 shipped to alice amount=15.0\n",
+        )
 
 
 if __name__ == "__main__":
