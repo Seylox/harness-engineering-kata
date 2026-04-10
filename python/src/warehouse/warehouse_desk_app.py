@@ -165,6 +165,34 @@ class EndOfDaySnapshot:
     events: list[str]
 
 
+@dataclass
+class OrderSnapshot:
+    sku: str
+    qty: int
+    status: str
+
+
+@dataclass
+class ReservationSnapshot:
+    customer: str
+    sku: str
+    qty: int
+    status: str
+    expires_at: float
+    order_id: str | None
+
+
+@dataclass
+class WarehouseSnapshot:
+    stock: dict[str, int]
+    reserved: dict[str, int]
+    price: dict[str, float]
+    cash_balance: float
+    next_order_number: int
+    orders: dict[str, OrderSnapshot]
+    reservations: dict[str, ReservationSnapshot]
+
+
 class WarehouseDeskApp:
     def __init__(self, clock=None):
         self._inventory = InventoryState()
@@ -410,6 +438,28 @@ class WarehouseDeskApp:
         for event in snapshot.events:
             print(f" - {event}")
 
+    def snapshot(self):
+        return WarehouseSnapshot(
+            stock=dict(self._stock),
+            reserved=dict(self._reserved),
+            price=dict(self._price),
+            cash_balance=self._cash_balance,
+            next_order_number=self._next_order_number,
+            orders=self._order_snapshots(),
+            reservations=self._reservation_snapshots(),
+        )
+
+    def events(self):
+        return list(self._event_log)
+
+    def count_snapshot(self, sku: str):
+        self._expire_reservations()
+        return self._count_snapshot(sku)
+
+    def end_of_day_snapshot(self):
+        self._expire_reservations()
+        return self._end_of_day_snapshot()
+
     def _count_snapshot(self, sku: str):
         return CountSnapshot(
             sku=sku,
@@ -432,3 +482,26 @@ class WarehouseDeskApp:
 
     def _count_cancelled_orders(self):
         return sum(1 for status in self._order_status.values() if status.startswith(OrderStatus.CANCELLED))
+
+    def _order_snapshots(self):
+        return {
+            order_id: OrderSnapshot(
+                sku=self._order_sku[order_id],
+                qty=self._order_qty[order_id],
+                status=status,
+            )
+            for order_id, status in self._order_status.items()
+        }
+
+    def _reservation_snapshots(self):
+        return {
+            reservation_id: ReservationSnapshot(
+                customer=reservation.customer,
+                sku=reservation.sku,
+                qty=reservation.qty,
+                status=reservation.status,
+                expires_at=reservation.expires_at,
+                order_id=reservation.order_id,
+            )
+            for reservation_id, reservation in self._reservations.items()
+        }
