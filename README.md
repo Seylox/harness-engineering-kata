@@ -77,6 +77,8 @@ For each step, throw away all code and get back to main, use this prompt, unless
 
   Ask the agent to research what TDD is and how it applies to agent workflows, explain it clearly, create a dedicated TDD skill, and then re-implement the feature using that skill.
 
+  The repository skill lives at [`skills/tdd/SKILL.md`](skills/tdd/SKILL.md).
+
 ### 9. Add Debugging Capability and Extract a Skill
 
   Enable the agent to run the app in debug mode, introduce a bug, ask the agent to diagnose and fix it, and then extract that debugging workflow into a reusable skill added to the repository.
