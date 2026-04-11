@@ -3,11 +3,13 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from warehouse.codex_stop_quality_gate import (
     REVIEWER_PROMPT,
     ReviewDecision,
@@ -19,13 +21,17 @@ from warehouse.codex_stop_quality_gate import (
     run_reviewer,
 )
 
+CWD_KEY = "cwd"
+STOP_HOOK_ACTIVE_KEY = "stop_hook_active"
+REPO_PATH = "/tmp/repo"
+
 
 class ParseStopHookPayloadTests(unittest.TestCase):
     def test_returns_none_for_invalid_json(self) -> None:
         self.assertIsNone(parse_stop_hook_payload("not-json"))
 
     def test_reads_cwd_and_stop_hook_state(self) -> None:
-        payload = json.dumps({"cwd": "/tmp/example", "stop_hook_active": True})
+        payload = json.dumps({CWD_KEY: "/tmp/example", STOP_HOOK_ACTIVE_KEY: True})
 
         context = parse_stop_hook_payload(payload)
 
@@ -107,7 +113,7 @@ class RunReviewerTests(unittest.TestCase):
 class MainTests(unittest.TestCase):
     def test_skips_nested_stop_hook_invocations(self) -> None:
         stdout = io.StringIO()
-        payload = json.dumps({"cwd": "/tmp/repo", "stop_hook_active": True})
+        payload = json.dumps({CWD_KEY: REPO_PATH, STOP_HOOK_ACTIVE_KEY: True})
 
         with patch("warehouse.codex_stop_quality_gate.run_reviewer") as run_reviewer_mock:
             exit_code = main(stdin=payload, stdout=stdout)
@@ -118,17 +124,16 @@ class MainTests(unittest.TestCase):
 
     def test_prints_block_json_when_reviewer_blocks(self) -> None:
         stdout = io.StringIO()
-        payload = json.dumps({"cwd": "/tmp/repo", "stop_hook_active": False})
+        payload = json.dumps({CWD_KEY: REPO_PATH, STOP_HOOK_ACTIVE_KEY: False})
 
-        with patch("warehouse.codex_stop_quality_gate.find_repo_root", return_value=Path("/tmp/repo")):
-            with patch(
-                "warehouse.codex_stop_quality_gate.run_reviewer",
-                return_value=ReviewDecision(
-                    decision="block",
-                    reason="Refactor process_line by extracting SELL handling.",
-                ),
-            ):
-                exit_code = main(stdin=payload, stdout=stdout)
+        with patch("warehouse.codex_stop_quality_gate.find_repo_root", return_value=Path(REPO_PATH)), patch(
+            "warehouse.codex_stop_quality_gate.run_reviewer",
+            return_value=ReviewDecision(
+                decision="block",
+                reason="Refactor process_line by extracting SELL handling.",
+            ),
+        ):
+            exit_code = main(stdin=payload, stdout=stdout)
 
         self.assertEqual(0, exit_code)
         self.assertEqual(
@@ -141,14 +146,13 @@ class MainTests(unittest.TestCase):
 
     def test_stays_silent_when_reviewer_allows(self) -> None:
         stdout = io.StringIO()
-        payload = json.dumps({"cwd": "/tmp/repo", "stop_hook_active": False})
+        payload = json.dumps({CWD_KEY: REPO_PATH, STOP_HOOK_ACTIVE_KEY: False})
 
-        with patch("warehouse.codex_stop_quality_gate.find_repo_root", return_value=Path("/tmp/repo")):
-            with patch(
-                "warehouse.codex_stop_quality_gate.run_reviewer",
-                return_value=ReviewDecision(decision="allow", reason="Looks good"),
-            ):
-                exit_code = main(stdin=payload, stdout=stdout)
+        with patch("warehouse.codex_stop_quality_gate.find_repo_root", return_value=Path(REPO_PATH)), patch(
+            "warehouse.codex_stop_quality_gate.run_reviewer",
+            return_value=ReviewDecision(decision="allow", reason="Looks good"),
+        ):
+            exit_code = main(stdin=payload, stdout=stdout)
 
         self.assertEqual(0, exit_code)
         self.assertEqual("", stdout.getvalue())

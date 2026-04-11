@@ -95,18 +95,26 @@ def build_reviewer_command(repo_root: Path, output_path: Path) -> list[str]:
 
 
 def parse_reviewer_output(raw_output: str) -> ReviewDecision | None:
+    parsed_output = _parse_json(raw_output)
+    if parsed_output is None:
+        return None
+    return _review_decision(parsed_output)
+
+
+def _parse_json(raw_output: str) -> dict[str, str] | None:
     try:
-        payload = json.loads(raw_output)
+        return json.loads(raw_output)
     except json.JSONDecodeError:
         return None
 
+
+def _review_decision(payload: dict[str, str]) -> ReviewDecision | None:
     decision = payload.get("decision")
     reason = payload.get("reason")
     if decision not in {"allow", "block"}:
         return None
     if not isinstance(reason, str) or not reason.strip():
         return None
-
     return ReviewDecision(decision=decision, reason=reason.strip())
 
 
@@ -131,28 +139,20 @@ def main(stdin: str | None = None, stdout: object | None = None) -> int:
     output_stream = stdout if stdout is not None else sys.stdout
     raw_payload = sys.stdin.read() if stdin is None else stdin
     context = parse_stop_hook_payload(raw_payload)
-    if context is not None and context.stop_hook_active:
-        return 0
+    decision = None if _should_skip_review(context) else _review_from_context(context)
+    if decision is not None and decision.decision == "block":
+        print(json.dumps({"decision": "block", "reason": decision.reason}), file=output_stream)
+    return 0
 
+
+def _should_skip_review(context: StopHookContext | None) -> bool:
+    return context is not None and context.stop_hook_active
+
+
+def _review_from_context(context: StopHookContext | None) -> ReviewDecision | None:
     start_path = context.cwd if context is not None else Path.cwd()
     repo_root = find_repo_root(start_path)
-    if repo_root is None:
-        return 0
-
-    decision = run_reviewer(repo_root)
-    if decision is None or decision.decision == "allow":
-        return 0
-
-    print(
-        json.dumps(
-            {
-                "decision": "block",
-                "reason": decision.reason,
-            }
-        ),
-        file=output_stream,
-    )
-    return 0
+    return None if repo_root is None else run_reviewer(repo_root)
 
 
 if __name__ == "__main__":
