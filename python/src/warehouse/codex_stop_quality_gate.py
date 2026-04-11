@@ -1,43 +1,25 @@
 from __future__ import annotations
 
+import ast
 import json
 import os
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 
-REVIEWER_PROMPT = """Spawn the `quality_reviewer` subagent, wait for it to finish, and then return only the subagent's final JSON result.
-
-The subagent must:
-1. Run the quality check: `cd python && flake8 src/`
-2. For each violation, read the offending function and assess whether it genuinely needs refactoring
-3. If there are real violations that should be fixed:
-   - Return decision "block" with a specific, actionable reason: name the function, explain the problem, suggest the refactoring (for example, extract a helper that owns one responsibility)
-4. If the code is clean or violations are minor, unavoidable, or tooling is unavailable:
-   - Return decision "allow"
-
-Constraints:
-- Work from the repository root.
-- Do not modify files.
-- Return only JSON matching the provided schema.
-- Do not block for trivial issues.
-"""
+MAX_FILE_LINES = 150
+MAX_CLASS_ATTRIBUTES = 6
+QUALITY_GATE_HEADER = "QUALITY GATE FAILED - fix these violations before finishing:"
+QUALITY_GATE_FOOTER = "Refactor: extract methods, reduce nesting, split files, introduce constants."
 
 
 @dataclass(frozen=True)
 class StopHookContext:
     cwd: Path
     stop_hook_active: bool
-
-
-@dataclass(frozen=True)
-class ReviewDecision:
-    decision: str
-    reason: str
 
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -72,63 +54,108 @@ def find_repo_root(start_path: Path) -> Path | None:
     return None
 
 
-def build_reviewer_command(repo_root: Path, output_path: Path) -> list[str]:
-    schema_path = repo_root / ".codex" / "hooks" / "reviewer-output.schema.json"
-    return [
-        "codex",
-        "exec",
-        "--cd",
-        str(repo_root),
-        "--sandbox",
-        "workspace-write",
-        "--disable",
-        "codex_hooks",
-        "--ephemeral",
-        "--color",
-        "never",
-        "--output-schema",
-        str(schema_path),
-        "--output-last-message",
-        str(output_path),
-        "-",
-    ]
+def run_flake8_checks(python_dir: Path, runner: Runner = subprocess.run) -> list[str]:
+    result = runner(
+        ["flake8", "src/"],
+        cwd=python_dir,
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    output = (result.stdout or "") + (result.stderr or "")
+    return [line for line in output.splitlines() if line.strip()]
 
 
-def parse_reviewer_output(raw_output: str) -> ReviewDecision | None:
-    try:
-        payload = json.loads(raw_output)
-    except json.JSONDecodeError:
-        return None
-
-    decision = payload.get("decision")
-    reason = payload.get("reason")
-    if decision not in {"allow", "block"}:
-        return None
-    if not isinstance(reason, str) or not reason.strip():
-        return None
-
-    return ReviewDecision(decision=decision, reason=reason.strip())
+def iter_source_files(src_dir: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in src_dir.rglob("*.py")
+        if path.name != "__init__.py"
+    )
 
 
-def run_reviewer(repo_root: Path, runner: Runner = subprocess.run) -> ReviewDecision | None:
-    with tempfile.TemporaryDirectory(prefix="codex-stop-hook-") as temp_dir:
-        output_path = Path(temp_dir) / "reviewer-output.json"
-        command = build_reviewer_command(repo_root, output_path)
-        result = runner(
-            command,
-            input=REVIEWER_PROMPT,
-            text=True,
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
-        if result.returncode != 0 or not output_path.exists():
-            return None
-        return parse_reviewer_output(output_path.read_text(encoding="utf-8"))
+def check_file_lengths(src_dir: Path, max_lines: int = MAX_FILE_LINES) -> list[str]:
+    violations: list[str] = []
+    for path in iter_source_files(src_dir):
+        line_count = len(path.read_text(encoding="utf-8").splitlines())
+        if line_count > max_lines:
+            violations.append(
+                f"{path.relative_to(src_dir.parent)}:1:1: FILE-LENGTH File has {line_count} lines (max {max_lines})"
+            )
+    return violations
 
 
-def main(stdin: str | None = None, stdout: object | None = None) -> int:
-    output_stream = stdout if stdout is not None else sys.stdout
+def count_instance_attributes(class_node: ast.ClassDef) -> set[str]:
+    attributes: set[str] = set()
+    for child in class_node.body:
+        if not isinstance(child, ast.FunctionDef) or child.name != "__init__":
+            continue
+        for node in ast.walk(child):
+            if not isinstance(node, ast.Attribute):
+                continue
+            if not isinstance(node.ctx, ast.Store):
+                continue
+            if not isinstance(node.value, ast.Name) or node.value.id != "self":
+                continue
+            attributes.add(node.attr)
+    return attributes
+
+
+def check_class_attributes(src_dir: Path, max_attributes: int = MAX_CLASS_ATTRIBUTES) -> list[str]:
+    violations: list[str] = []
+    for path in iter_source_files(src_dir):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            attributes = count_instance_attributes(node)
+            if len(attributes) > max_attributes:
+                violations.append(
+                    (
+                        f"{path.relative_to(src_dir.parent)}:{node.lineno}:1: CLASS-ATTRS "
+                        f"Class {node.name} has {len(attributes)} instance attributes "
+                        f"(max {max_attributes}): {sorted(attributes)}"
+                    )
+                )
+    return violations
+
+
+def collect_quality_violations(repo_root: Path, runner: Runner = subprocess.run) -> list[str]:
+    python_dir = repo_root / "python"
+    src_dir = python_dir / "src"
+    if not python_dir.is_dir() or not src_dir.is_dir():
+        return []
+
+    violations: list[str] = []
+    violations.extend(run_flake8_checks(python_dir, runner=runner))
+    violations.extend(check_file_lengths(src_dir))
+    violations.extend(check_class_attributes(src_dir))
+    return violations
+
+
+def format_quality_gate_message(violations: list[str]) -> str:
+    return "\n".join(
+        [
+            QUALITY_GATE_HEADER,
+            "",
+            *violations,
+            "",
+            QUALITY_GATE_FOOTER,
+        ]
+    )
+
+
+def main(
+    stdin: str | None = None,
+    stdout: object | None = None,
+    stderr: object | None = None,
+    runner: Runner = subprocess.run,
+) -> int:
+    error_stream = stderr if stderr is not None else sys.stderr
     raw_payload = sys.stdin.read() if stdin is None else stdin
     context = parse_stop_hook_payload(raw_payload)
     if context is not None and context.stop_hook_active:
@@ -139,20 +166,12 @@ def main(stdin: str | None = None, stdout: object | None = None) -> int:
     if repo_root is None:
         return 0
 
-    decision = run_reviewer(repo_root)
-    if decision is None or decision.decision == "allow":
+    violations = collect_quality_violations(repo_root, runner=runner)
+    if not violations:
         return 0
 
-    print(
-        json.dumps(
-            {
-                "decision": "block",
-                "reason": decision.reason,
-            }
-        ),
-        file=output_stream,
-    )
-    return 0
+    print(format_quality_gate_message(violations), file=error_stream)
+    return 2
 
 
 if __name__ == "__main__":
