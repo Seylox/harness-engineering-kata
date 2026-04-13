@@ -99,6 +99,22 @@ cd python
 python main.py
 ```
 
+For targeted reproductions, run explicit commands instead of the full demo:
+
+```bash
+cd python
+python main.py --command 'SELL;alice;STAPLER;2' --command 'CANCEL;O1001'
+```
+
+To debug the same scenario under `pdb`:
+
+```bash
+cd python
+python -m pdb -c 'b src/warehouse/warehouse_desk_app.py:78' -c c main.py \
+  --command 'SELL;alice;STAPLER;2' \
+  --command 'CANCEL;O1001'
+```
+
 
 ## Quality tools by language
 
